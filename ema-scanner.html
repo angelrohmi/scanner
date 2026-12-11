@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EMA 역배열 돌파 스캐너</title>
+<style>
+:root{color-scheme:light;--bg:#eef1f4;--panel:#fff;--ink:#17212b;--dim:#5d6b79;--line:#d4dbe2;--long:#087f6a;--short:#c2364f}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121a23;--panel:#1a2531;--ink:#e6edf3;--dim:#93a3b3;--line:#2c3a49;--long:#35c9a8;--short:#ff6b82}}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:760px;margin:auto;padding:16px}
+h1{font-size:22px;margin:0 0 12px}
+.set{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
+label{font-size:13px;color:var(--dim)}
+select,button{width:100%;box-sizing:border-box;font:inherit;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink)}
+button{margin-top:12px;background:var(--ink);color:var(--bg);font-weight:700;cursor:pointer}
+#msg{color:var(--dim);min-height:1.5em}
+.row{background:var(--panel);border-left:5px solid var(--long);padding:10px 12px;margin:6px 0;cursor:pointer}
+.row.s{border-color:var(--short)}
+.row b{font-size:17px}.side{color:var(--long);font-weight:700}.s .side{color:var(--short)}
+.sub{font-size:13px;color:var(--dim)}
+canvas{width:100%;height:260px;display:block;margin-top:8px}
+a{color:inherit}
+</style>
+</head>
+<body>
+<main>
+<h1>EMA 역배열 돌파 스캐너</h1>
+<div class="set">
+<label>봉<select id="tf"><option>15m</option><option>1h</option><option selected>4h</option><option>1d</option></select></label>
+<label>돌파선<select id="pair"></select></label>
+<label>배열 조건<select id="min"><option value="3">3/5 이상</option><option value="4" selected>4/5 이상</option><option value="5">5/5 완전 배열</option></select></label>
+<label>최근 몇 봉 이내<select id="within"><option>1</option><option selected>3</option><option>5</option><option>10</option></select></label>
+<label>거래대금 상위<select id="top"><option>50</option><option selected>100</option><option>150</option></select></label>
+</div>
+<button id="go">타점 찾기</button>
+<p id="msg">롱: 역배열에서 단기선 상향 돌파. 숏: 정배열에서 단기선 하향 돌파.</p>
+<div id="out"></div>
+</main>
+<script>
+const P=[13,21,50,100,200,365], API='https://fapi.binance.com/fapi/v1/';
+const COL=['#e8a317','#e0662b','#3b82f6','#8b5cf6','#ec4899','#7b8794'];
+const $=id=>document.getElementById(id);
+const pairs=[];
+for(const f of [0,1]) for(let s=f+1;s<6;s++) pairs.push([f,s]);
+$('pair').innerHTML=pairs.map(([f,s],i)=>`<option value="${i}">${P[f]} × ${P[s]}</option>`).join('')+'<option value="all">전체 조합</option>';
+$('pair').value='1';
+
+function ema(c,n){
+  const k=2/(n+1), r=Array(c.length).fill(null);
+  let v=c.slice(0,n).reduce((a,b)=>a+b,0)/n; r[n-1]=v;
+  for(let i=n;i<c.length;i++){v+=(c[i]-v)*k;r[i]=v}
+  return r;
+}
+async function get(path){
+  const r=await fetch(API+path);
+  if(!r.ok) throw new Error(r.status===429||r.status===418?'요청 한도 초과. 몇 분 뒤 다시 시도하세요.':'바이낸스 응답 오류 '+r.status);
+  return r.json();
+}
+function find(k,opt){
+  const c=k.map(x=>+x[4]), E=P.map(n=>ema(c,n)), last=c.length-1, hits=[];
+  for(const [f,s] of opt.pairs){
+    for(let i=last;i>last-opt.within;i--){
+      const now=E[f][i]-E[s][i], prev=E[f][i-1]-E[s][i-1];
+      const long=prev<=0&&now>0, short=prev>=0&&now<0;
+      if(!long&&!short) continue;
+      // 돌파 직전 봉의 인접선 5쌍 중 역배열(롱) 또는 정배열(숏) 개수
+      let n=0;
+      for(let j=0;j<5;j++) if(long?E[j][i-1]<E[j+1][i-1]:E[j][i-1]>E[j+1][i-1]) n++;
+      // 돌파 후 다시 뒤집힌 신호는 제외
+      const alive=long?E[f][last]>E[s][last]:E[f][last]<E[s][last];
+      if(n>=opt.min&&alive){
+        const recent=k.slice(-20);
+        const stop=long?Math.min(...recent.map(x=>+x[3])):Math.max(...recent.map(x=>+x[2]));
+        hits.push({long,f,s,n,ago:last-i,price:c[last],stop});
+      }
+      break;
+    }
+  }
+  return {hits,c,E};
+}
+function draw(cv,c,E){
+  const w=cv.width=cv.clientWidth*2,h=cv.height=520,g=cv.getContext('2d'),N=150;
+  const lines=[c,...E].map(a=>a.slice(-N));
+  const all=lines.flat().filter(v=>v!=null),lo=Math.min(...all),hi=Math.max(...all);
+  lines.forEach((a,i)=>{
+    g.beginPath();g.lineWidth=i?2:4;
+    g.strokeStyle=i?COL[i-1]:getComputedStyle(document.body).color;
+    a.forEach((v,x)=>g.lineTo(x/(N-1)*w,h-10-(v-lo)/(hi-lo||1)*(h-20)));
+    g.stroke();
+  });
+}
+function show(sym,h,c,E){
+  const d=document.createElement('div');
+  d.className='row'+(h.long?'':' s');d.tabIndex=0;
+  const risk=Math.abs(h.price-h.stop)/h.price*100;
+  d.innerHTML=`<b>${sym}</b> <span class="side">${h.long?'롱':'숏'}</span> ${P[h.f]}×${P[h.s]}
+  <div class="sub">종가 ${h.price}, ${h.ago?h.ago+'봉 전':'직전 마감봉'} 돌파, 배열 ${h.n}/5<br>손절 참고 ${h.stop} (${risk.toFixed(1)}%)</div>`;
+  const open=()=>{
+    if(d.querySelector('canvas')) return;
+    d.insertAdjacentHTML('beforeend',`<canvas></canvas><div class="sub">${P.map((p,i)=>`<span style="color:${COL[i]}">■</span> ${p}`).join(' ')}<br><a target="_blank" href="https://www.tradingview.com/chart/?symbol=BINANCE:${sym}.P">트레이딩뷰에서 보기</a></div>`);
+    draw(d.querySelector('canvas'),c,E);
+  };
+  d.onclick=open;d.onkeydown=e=>{if(e.key==='Enter')open()};
+  $('out').append(d);
+}
+$('go').onclick=async()=>{
+  $('go').disabled=true;$('out').innerHTML='';
+  const tf=$('tf').value, opt={min:+$('min').value,within:+$('within').value,
+    pairs:$('pair').value==='all'?pairs:[pairs[$('pair').value]]};
+  let done=0,found=0,skip=0,fail=0;
+  try{
+    const [info,tick]=await Promise.all([get('exchangeInfo'),get('ticker/24hr')]);
+    const ok=new Set(info.symbols.filter(s=>s.status==='TRADING'&&s.contractType==='PERPETUAL'&&s.quoteAsset==='USDT'&&s.underlyingType==='COIN'&&!['BTCUSDT','USDCUSDT'].includes(s.symbol)).map(s=>s.symbol));
+    const list=tick.filter(t=>ok.has(t.symbol)).sort((a,b)=>b.quoteVolume-a.quoteVolume).slice(0,+$('top').value);
+    for(let i=0;i<list.length;i+=5){
+      await Promise.all(list.slice(i,i+5).map(async({symbol})=>{
+        try{
+          let k=await get(`klines?symbol=${symbol}&interval=${tf}&limit=1500`);
+          k=k.filter(x=>x[6]<Date.now()); // 마감된 봉만 사용
+          if(k.length<500){skip++;return}
+          const r=find(k,opt);
+          r.hits.forEach(h=>{found++;show(symbol,h,r.c,r.E)});
+        }catch(e){fail++}
+        done++;
+      }));
+      $('msg').textContent=`검색 중 ${Math.min(i+5,list.length)}/${list.length}, 신호 ${found}개`;
+      await new Promise(r=>setTimeout(r,400));
+    }
+    $('msg').textContent=`완료: 신호 ${found}개, 상장 기간 부족 ${skip}개, 불러오기 실패 ${fail}개`+(found?'':'. 배열 조건을 낮추거나 봉 범위를 늘려 보세요.');
+  }catch(e){
+    $('msg').textContent='데이터를 불러오지 못했습니다. 인터넷 연결이나 접속 지역 제한을 확인하세요. ('+e.message+')';
+  }
+  $('go').disabled=false;
+};
+</script>
+</body>
+</html>

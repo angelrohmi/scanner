@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EMA 역배열 돌파 스캐너</title>
+<style>
+:root{color-scheme:light;--bg:#eef1f4;--panel:#fff;--ink:#17212b;--dim:#5d6b79;--line:#d4dbe2;--long:#087f6a;--short:#c2364f}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121a23;--panel:#1a2531;--ink:#e6edf3;--dim:#93a3b3;--line:#2c3a49;--long:#35c9a8;--short:#ff6b82}}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:760px;margin:auto;padding:16px}
+h1{font-size:22px;margin:0 0 12px}
+.set{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
+label{font-size:13px;color:var(--dim)}
+select,button{width:100%;box-sizing:border-box;font:inherit;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink)}
+button{margin-top:12px;background:var(--ink);color:var(--bg);font-weight:700;cursor:pointer}
+#msg{color:var(--dim);min-height:1.5em}
+.row{background:var(--panel);border-left:5px solid var(--long);padding:10px 12px;margin:6px 0;cursor:pointer}
+.row.s{border-color:var(--short)}
+.row b{font-size:17px}.side{color:var(--long);font-weight:700}.s .side{color:var(--short)}
+.sub{font-size:13px;color:var(--dim)}
+canvas{width:100%;height:260px;display:block;margin-top:8px}
+a{color:inherit}
+.t{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--ink);padding:6px 0}.t input{width:20px;height:20px}
+</style>
+</head>
+<body>
+<main>
+<h1>EMA 역배열 돌파 스캐너</h1>
+<label>관심종목 파일 (.txt, 여러 개 가능)<input type="file" id="files" accept=".txt,text/plain" multiple></label>
+<p id="info" class="sub"></p>
+<div class="set">
+<label>봉<select id="tf"><option>15m</option><option>1h</option><option selected>4h</option><option>1d</option></select></label>
+<label>돌파선<select id="pair"></select></label>
+<label>배열 조건<select id="min"><option value="3">3/5 이상</option><option value="4" selected>4/5 이상</option><option value="5">5/5 완전 배열</option></select></label>
+<label>최근 몇 봉 이내<select id="within"><option>1</option><option selected>3</option><option>5</option><option>10</option></select></label>
+<label>돌파 봉 거래량<select id="vol"><option value="1.5" selected>평균의 1.5배 이상</option><option value="2">2배 이상</option><option value="3">3배 이상</option></select></label>
+<label>RSI(14)<select id="rsi"><option value="avoid" selected>추격 제외</option><option value="touch">과매도·과매수 후 반전</option></select></label>
+<label>거래소<select id="ex"></select></label>
+<label>거래대금 상위<select id="top"><option>50</option><option selected>100</option><option>300</option><option value="9999">전체</option></select></label>
+</div>
+<div class="set"><label class="t"><input type="checkbox" id="uLong" checked>롱 신호</label><label class="t"><input type="checkbox" id="uShort" checked>숏 신호</label><label class="t"><input type="checkbox" id="uArr" checked>배열 조건</label><label class="t"><input type="checkbox" id="uVol" checked>거래량 필터</label><label class="t"><input type="checkbox" id="uRsi" checked>RSI 필터</label><label class="t"><input type="checkbox" id="uRwa" checked>주식·원자재 제외(비트겟)</label><label class="t"><input type="checkbox" id="uBt">백테스트</label><label>목표가(손절폭의 배수)<select id="rr"><option>1</option><option>1.5</option><option selected>2</option><option>3</option></select></label></div>
+<button id="go">타점 찾기</button>
+<p id="bt"></p>
+<p id="msg">롱: 역배열에서 단기선 상향 돌파. 숏: 정배열에서 단기선 하향 돌파.</p>
+<div id="out"></div>
+</main>
+<script>
+const P=[13,21,50,100,200,365], MIN={'15m':15,'1h':60,'4h':240,'1d':1440}, NEED=1200;
+const COL=['#e8a317','#e0662b','#3b82f6','#8b5cf6','#ec4899','#7b8794'];
+const $=id=>document.getElementById(id);
+const pairs=[];
+for(const f of [0,1]) for(let s=f+1;s<6;s++) pairs.push([f,s]);
+$('pair').innerHTML=pairs.map(([f,s],i)=>`<option value="${i}">${P[f]} × ${P[s]}</option>`).join('')+'<option value="all">전체 조합</option>';
+$('pair').value='1';
+
+function ema(c,n){
+  const k=2/(n+1), r=Array(c.length).fill(null);
+  let v=c.slice(0,n).reduce((a,b)=>a+b,0)/n; r[n-1]=v;
+  for(let i=n;i<c.length;i++){v+=(c[i]-v)*k;r[i]=v}
+  return r;
+}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const slot={};
+// 거래소별 요청 간격을 지키고, 한도 초과면 잠시 뒤 재시도
+async function get(url,gap=70){
+  const host=new URL(url).host;
+  for(let t=0;t<3;t++){
+    const at=Math.max(Date.now(),slot[host]||0);slot[host]=at+gap;
+    await sleep(at-Date.now());
+    const r=await fetch(url);
+    if(r.status===418) throw new Error('접속 차단 중. 잠시 뒤 다시 시도');
+    if(r.status!==429){
+      const j=await r.json();
+      if(j.code==='50011'||j.retCode===10006){await sleep(2000);continue}
+      if(!r.ok||(j.code!=null&&!['0','00000'].includes(String(j.code)))||j.retCode>0) throw new Error(j.msg||j.retMsg||r.status);
+      return j;
+    }
+    await sleep(3000);
+  }
+  throw new Error('요청 한도 초과');
+}
+const okxId=s=>s.replace(/USDT$/,'-USDT-SWAP');
+// 모든 거래소의 봉은 [시간,시가,고가,저가,종가] 순서. 과거 방향으로 이어 받기
+async function pages(fetchPage){
+  const m=new Map();let end=Date.now();
+  while(m.size<NEED){
+    const a=await fetchPage(end), before=m.size;
+    a.forEach(x=>m.set(+x[0],x));
+    if(m.size===before) break;
+    end=Math.min(...m.keys());
+  }
+  return [...m.keys()].sort((a,b)=>a-b).map(t=>m.get(t));
+}
+const EX={
+  BITGET:{
+    candles:(s,tf)=>pages(async e=>(await get(`https://api.bitget.com/api/v2/mix/market/history-candles?symbol=${encodeURIComponent(s)}&productType=USDT-FUTURES&granularity=${{'15m':'15m','1h':'1H','4h':'4H','1d':'1Dutc'}[tf]}&endTime=${e}&limit=200`)).data),
+    volumes:async()=>(await get('https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES')).data.map(t=>[t.symbol,+t.usdtVolume])},
+  BINANCE:{
+    candles:(s,tf)=>get(`https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(s)}&interval=${tf}&limit=1500`,150),
+    volumes:async()=>(await get('https://fapi.binance.com/fapi/v1/ticker/24hr')).map(t=>[t.symbol,+t.quoteVolume])},
+  BYBIT:{
+    candles:(s,tf)=>pages(async e=>(await get(`https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(s)}&interval=${{'15m':'15','1h':'60','4h':'240','1d':'D'}[tf]}&end=${e-1}&limit=1000`)).result.list),
+    volumes:async()=>(await get('https://api.bybit.com/v5/market/tickers?category=linear')).result.list.map(t=>[t.symbol,+t.turnover24h])},
+  OKX:{
+    candles:(s,tf)=>pages(async e=>(await get(`https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxId(s))}&bar=${{'15m':'15m','1h':'1H','4h':'4H','1d':'1Dutc'}[tf]}&after=${e}&limit=300`,110)).data),
+    volumes:async()=>(await get('https://www.okx.com/api/v5/market/tickers?instType=SWAP')).data.map(t=>[t.instId.replace('-SWAP','').replace('-',''),t.volCcy24h*t.last])}
+};
+
+// 관심종목 파일: "거래소:심볼.P" 를 쉼표나 줄바꿈으로 구분
+let lists={};
+try{lists=JSON.parse(localStorage.getItem('lists'))||{}}catch(e){}
+function refresh(){
+  const names=Object.keys(lists);
+  $('ex').innerHTML=names.map(n=>`<option value="${n}">${n} (${lists[n].length})</option>`).join('');
+  $('info').textContent=names.length?'저장된 목록이 있습니다. 새 파일을 넣으면 해당 거래소 목록이 교체됩니다.':'먼저 관심종목 파일을 넣어 주세요.';
+}
+$('files').onchange=async e=>{
+  const add={}, unknown=new Set();
+  for(const f of e.target.files){
+    for(const item of (await f.text()).split(/[,\n\r]+/)){
+      const [ex,sym]=item.trim().toUpperCase().split(':');
+      if(!sym) continue;
+      if(!EX[ex]){unknown.add(ex);continue}
+      (add[ex]=add[ex]||new Set()).add(sym.replace(/\.P$/,''));
+    }
+  }
+  for(const ex in add) lists[ex]=[...add[ex]];
+  try{localStorage.setItem('lists',JSON.stringify(lists))}catch(e){}
+  refresh();
+  if(unknown.size) $('info').textContent='지원하지 않는 거래소: '+[...unknown].join(', ');
+};
+refresh();
+// 켜고 끈 설정 기억
+try{const v=JSON.parse(localStorage.getItem('boxes'))||{};for(const i in v)$(i).checked=v[i]}catch(e){}
+document.querySelectorAll('.t input').forEach(x=>x.onchange=()=>{try{localStorage.setItem('boxes',JSON.stringify(Object.fromEntries([...document.querySelectorAll('.t input')].map(b=>[b.id,b.checked]))))}catch(e){}});
+
+function rsi(c,n=14){
+  const r=Array(c.length).fill(null);let u=0,d=0;
+  for(let i=1;i<c.length;i++){
+    const x=c[i]-c[i-1], g=Math.max(x,0), l=Math.max(-x,0);
+    if(i<=n){u+=g/n;d+=l/n}else{u=(u*(n-1)+g)/n;d=(d*(n-1)+l)/n}
+    if(i>=n) r[i]=u+d?100*u/(u+d):50;
+  }
+  return r;
+}
+function find(k,opt){
+  const c=k.map(x=>+x[4]), R=rsi(c), E=P.map(n=>ema(c,n)), last=c.length-1, hits=[], trades=[];
+  // i번째 마감봉에서 켜 둔 조건을 모두 만족하는 돌파인지 확인
+  function signal(i,f,s){
+    const now=E[f][i]-E[s][i], prev=E[f][i-1]-E[s][i-1];
+    const long=prev<=0&&now>0, short=prev>=0&&now<0;
+    if(!(long&&opt.long)&&!(short&&opt.short)) return null;
+    let n=0;
+    for(let j=0;j<5;j++) if(long?E[j][i-1]<E[j+1][i-1]:E[j][i-1]>E[j+1][i-1]) n++;
+    if(opt.arr&&n<opt.min) return null;
+    const vr=+k[i][5]/(k.slice(i-20,i).reduce((a,x)=>a+ +x[5],0)/20||Infinity);
+    if(opt.useVol&&vr<opt.vol) return null;
+    if(opt.useRsi){
+      if(long?R[i]>=70:R[i]<=30) return null;
+      const past=R.slice(i-30,i+1);
+      if(opt.rsi==='touch'&&!(long?Math.min(...past)<=30:Math.max(...past)>=70)) return null;
+    }
+    const recent=k.slice(i-19,i+1);
+    const stop=long?Math.min(...recent.map(x=>+x[3])):Math.max(...recent.map(x=>+x[2]));
+    return {long,f,s,n,vr,rsi:R[i],price:c[i],stop};
+  }
+  for(const [f,s] of opt.pairs){
+    for(let i=last;i>last-opt.within;i--){
+      if((E[f][i]-E[s][i]>0)===(E[f][i-1]-E[s][i-1]>0)) continue;
+      const h=signal(i,f,s);
+      if(h) hits.push({...h,ago:last-i});
+      break;
+    }
+    if(!opt.bt) continue;
+    for(let i=400;i<last;i++){
+      const h=signal(i,f,s);
+      if(!h) continue;
+      const risk=Math.abs(h.price-h.stop);
+      if(!risk) continue;
+      const target=h.price+(h.long?1:-1)*risk*opt.rr;
+      // 같은 봉에서 둘 다 닿으면 손절로 계산. 왕복 수수료 0.12% 반영
+      for(let j=i+1;j<=last;j++){
+        const hi=+k[j][2], lo=+k[j][3];
+        const lost=h.long?lo<=h.stop:hi>=h.stop, won=h.long?hi>=target:lo<=target;
+        if(lost||won){trades.push({t:+k[j][0],win:!lost,r:(lost?-1:opt.rr)-0.0012*h.price/risk});break}
+      }
+    }
+  }
+  return {hits,trades,c,E};
+}
+function stats(a){
+  if(!a.length) return '거래 없음';
+  let run=0,worst=0;
+  for(const x of [...a].sort((p,q)=>p.t-q.t)){run=x.win?0:run+1;worst=Math.max(worst,run)}
+  const win=a.filter(x=>x.win).length, sum=a.reduce((p,x)=>p+x.r,0);
+  return `${a.length}회, 승률 ${(win/a.length*100).toFixed(0)}%, 평균 ${(sum/a.length).toFixed(2)}R, 합계 ${sum.toFixed(1)}R, 최대 연속 손실 ${worst}회`;
+}
+function draw(cv,c,E){
+  const w=cv.width=cv.clientWidth*2,h=cv.height=520,g=cv.getContext('2d'),N=150;
+  const lines=[c,...E].map(a=>a.slice(-N));
+  const all=lines.flat().filter(v=>v!=null),lo=Math.min(...all),hi=Math.max(...all);
+  lines.forEach((a,i)=>{
+    g.beginPath();g.lineWidth=i?2:4;
+    g.strokeStyle=i?COL[i-1]:getComputedStyle(document.body).color;
+    a.forEach((v,x)=>g.lineTo(x/(N-1)*w,h-10-(v-lo)/(hi-lo||1)*(h-20)));
+    g.stroke();
+  });
+}
+function show(sym,h,c,E){
+  const d=document.createElement('div');
+  d.className='row'+(h.long?'':' s');d.tabIndex=0;
+  const risk=Math.abs(h.price-h.stop)/h.price*100;
+  d.innerHTML=`<b>${sym}</b> <span class="side">${h.long?'롱':'숏'}</span> ${P[h.f]}×${P[h.s]}
+  <div class="sub">종가 ${h.price}, ${h.ago?h.ago+'봉 전':'직전 마감봉'} 돌파, 배열 ${h.n}/5<br>${h.bt?'이 종목 과거: '+h.bt+'<br>':''}거래량 ${h.vr.toFixed(1)}배, RSI ${h.rsi.toFixed(0)}<br>손절 참고 ${h.stop} (${risk.toFixed(1)}%)</div>`;
+  const open=()=>{
+    if(d.querySelector('canvas')) return;
+    d.insertAdjacentHTML('beforeend',`<canvas></canvas><div class="sub">${P.map((p,i)=>`<span style="color:${COL[i]}">■</span> ${p}`).join(' ')}<br><a target="_blank" href="https://www.tradingview.com/chart/?symbol=${encodeURIComponent(h.ex+':'+sym+'.P')}">트레이딩뷰에서 보기</a></div>`);
+    draw(d.querySelector('canvas'),c,E);
+  };
+  d.onclick=open;d.onkeydown=e=>{if(e.key==='Enter')open()};
+  $('out').append(d);
+}
+$('go').onclick=async()=>{
+  $('go').disabled=true;$('out').innerHTML='';
+  const tf=$('tf').value, opt={long:$('uLong').checked,short:$('uShort').checked,arr:$('uArr').checked,useVol:$('uVol').checked,useRsi:$('uRsi').checked,bt:$('uBt').checked,rr:+$('rr').value,vol:+$('vol').value,rsi:$('rsi').value,min:+$('min').value,within:+$('within').value,
+    pairs:$('pair').value==='all'?pairs:[pairs[$('pair').value]]};
+  const ex=$('ex').value, X=EX[ex], all=[];$('bt').textContent='';
+  let found=0,skip=0,fail=0,done=0,err='';
+  if(!X){$('msg').textContent='먼저 관심종목 파일을 넣어 주세요.';$('go').disabled=false;return}
+  let list=lists[ex].filter(s=>!['BTCUSDT','USDCUSDT'].includes(s));
+  $('msg').textContent='종목 목록 준비 중';
+  if(ex==='BITGET'&&$('uRwa').checked) try{ // 주식·원자재 선물 제외
+    const c=await get('https://api.bitget.com/api/v2/mix/market/contracts?productType=USDT-FUTURES');
+    const rwa=new Set(c.data.filter(x=>x.isRwa==='YES').map(x=>x.symbol));
+    list=list.filter(s=>!rwa.has(s));
+  }catch(e){}
+  try{
+    const v=new Map(await X.volumes());
+    list.sort((a,b)=>(v.get(b)||0)-(v.get(a)||0));
+  }catch(e){}
+  list=list.slice(0,+$('top').value);
+  for(let i=0;i<list.length;i+=5){
+    await Promise.all(list.slice(i,i+5).map(async sym=>{
+      try{
+        const k=(await X.candles(sym,tf)).filter(x=>+x[0]+MIN[tf]*60000<=Date.now());
+        if(k.length<500) skip++;
+        else{
+          const r=find(k,opt);
+          all.push(...r.trades);
+          r.hits.forEach(h=>{found++;h.ex=ex;if(opt.bt)h.bt=stats(r.trades);show(sym,h,r.c,r.E)});
+        }
+      }catch(e){fail++;err=e.message}
+      $('msg').textContent=`검색 중 ${++done}/${list.length}, 신호 ${found}개`;
+    }));
+    if(done===fail&&done>=5) break;
+  }
+  if(opt.bt) $('bt').textContent='백테스트(검색한 전체 종목): '+stats(all)+'. 1R은 한 번의 손절 금액이고, 펀딩비는 빠져 있어요.';
+  $('msg').textContent=`완료 ${done}/${list.length}: 신호 ${found}개, 상장 기간 부족 ${skip}개, 실패 ${fail}개`+(err?` (${err})`:'');
+  $('go').disabled=false;
+};
+</script>
+</body>
+</html>
